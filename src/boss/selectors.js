@@ -47,6 +47,10 @@ export const BOSS = {
   limitDialogBody: ".chat-block-body",
   limitReachedTexts: ["150", "休息一下", "无法进行沟通"], // 弹窗正文含其一表示今日已达上限
   dialogConfirm: ".default-btn.sure-btn",
-  dialogCancel: ".default-btn.cancel-btn",
-  stayOnPageText: "留在此页", // 投递成功弹窗里的按钮
+  greetingDialog: '.greet-boss-dialog, dialog, [role="dialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
+  greetingTitle: ".greet-boss-header h3, h2, h3, [role=heading]",
+  greetingTitleText: "已向BOSS发送消息",
+  greetingAction: 'a, button, [role="button"], .cancel-btn, .sure-btn',
+  greetingClose: ".greet-boss-header .close",
+  stayOnPageText: "留在此页",
 };

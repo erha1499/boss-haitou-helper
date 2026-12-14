@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         boss海投助手
 // @namespace    https://github.com/erha1499
-// @version      2.7.0
+// @version      2.7.1
 // @description  BOSS 直聘批量筛选与自动沟通：岗位类型、关键词、薪资、招聘者多层筛选，实时预览筛选结果。安装后打开 BOSS 直聘「职位」页使用
 // @author       erha1499
 // @match        https://www.zhipin.com/*
@@ -94,9 +94,63 @@
     limitDialogBody: ".chat-block-body",
     limitReachedTexts: ["150", "休息一下", "无法进行沟通"], // 弹窗正文含其一表示今日已达上限
     dialogConfirm: ".default-btn.sure-btn",
-    dialogCancel: ".default-btn.cancel-btn",
-    stayOnPageText: "留在此页", // 投递成功弹窗里的按钮
+    greetingDialog: '.greet-boss-dialog, dialog, [role="dialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
+    greetingTitle: ".greet-boss-header h3, h2, h3, [role=heading]",
+    greetingTitleText: "已向BOSS发送消息",
+    greetingAction: 'a, button, [role="button"], .cancel-btn, .sure-btn',
+    greetingClose: ".greet-boss-header .close",
+    stayOnPageText: "留在此页",
   };
+
+  function visible(el) {
+    if (el.closest('[hidden], [aria-hidden="true"], dialog:not([open])')) return false;
+    if (el.checkVisibility) return el.checkVisibility({ visibilityProperty: true });
+    for (let node = el; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return true;
+  }
+
+  const normalize = (text) => text.replace(/[\s\u200b-\u200d\ufeff]/g, "");
+  const label = (el) => normalize(el.innerText ?? el.textContent);
+  const matches = (el, text) => label(el) === text && visible(el);
+
+  function findLimitDialog() {
+    return [...document.querySelectorAll(BOSS.limitDialog)].find(visible);
+  }
+
+  // 限制提醒也会使用 cancel-btn。只认同一可见弹窗内的按钮组合或发送成功标题。
+  function findGreetingClose() {
+    for (const dialog of document.querySelectorAll(BOSS.greetingDialog)) {
+      if (dialog.closest(BOSS.limitDialog) || !visible(dialog)) continue;
+      const actions = [...dialog.querySelectorAll(BOSS.greetingAction)];
+      const button = (text) => actions.find((el) => matches(el, text))
+        || [...dialog.querySelectorAll("span, div")].find((el) => !el.childElementCount && matches(el, text));
+      const stay = button(BOSS.stayOnPageText);
+      const sent = [...dialog.querySelectorAll(BOSS.greetingTitle)]
+        .some((el) => matches(el, BOSS.greetingTitleText));
+      if (stay && (sent || button(BOSS.chatButtonContacted))) return stay;
+      if (sent) {
+        const close = dialog.querySelector(BOSS.greetingClose);
+        if (close && visible(close)) return close;
+      }
+    }
+
+    // 弹窗外层改名时，仅接受并排的两个操作按钮，不能拿详情区的“继续沟通”凑对。
+    for (const stay of document.querySelectorAll(BOSS.greetingAction)) {
+      if (normalize(stay.textContent) !== BOSS.stayOnPageText || stay.closest(BOSS.limitDialog) || !visible(stay)) continue;
+      const other = stay.nextElementSibling || stay.previousElementSibling;
+      if (other?.matches(BOSS.greetingAction) && !other.matches(BOSS.chatButton) && matches(other, BOSS.chatButtonContacted)) return stay;
+    }
+    return null;
+  }
+
+  // 只用于超时诊断，不依赖开发者工具，也不把招呼语或页面正文写进日志。
+  function hasGreetingHint() {
+    const text = normalize(document.body.innerText ?? document.body.textContent);
+    return text.includes(BOSS.greetingTitleText) || text.includes(BOSS.stayOnPageText);
+  }
 
   function cleanDesc(descElement) {
     if (!descElement) return "";
@@ -5027,15 +5081,19 @@
       run.guard.ok("chat");
       if (!Delivery.isCurrent(run)) return "stopped";
       if (state.delivery.dailyCount >= Math.min(state.targetCount, CONFIG.DAILY_LIMIT)) return "target";
+      if (findGreetingClose() || findLimitDialog()) {
+        this.log("上一次的沟通弹窗未关闭，已停止投递，请先手动处理");
+        run.failed = true;
+        stopProcess(run);
+        return "stopped";
+      }
       chatBtn.click();
 
-      // 检测 BOSS 限制弹窗（120 提醒 / 150 上限）
-      const isLimitReached = await this.handleLimitDialogs(run);
+      const result = await this.waitForChatResult(run);
       if (!Delivery.isCurrent(run, true)) return "stopped";
-      if (isLimitReached) return "limit";
+      if (result === "limit") return "limit";
 
-      const confirmed = await this.handleGreetingModal(item.company, item.logo, item.job, run);
-      if (confirmed) {
+      if (result === "sent" && await this.handleGreetingModal(item.company, item.logo, item.job, run)) {
         run.guard.ok("confirm");
         ContactedJobs.add(run.uid, item.jobId);
         SkippedJobs.remove(run.uid, [item.jobId]);
@@ -5065,7 +5123,8 @@
         return false;
       }
       if (result === "unconfirmed") {
-        this.log(`${prefix}，未确认投递成功，未增加次数`);
+        const hint = hasGreetingHint() ? "看到了沟通提示，但未识别出成功弹窗的关闭按钮" : "未检测到发送成功提示";
+        this.log(`${prefix}，未确认投递成功，未增加次数（${hint}）`);
         return !this.stopIfBroken(run, "confirm");
       }
       return false;
@@ -5344,38 +5403,25 @@
       return !!ready;
     },
 
-    async handleLimitDialogs(run) {
-      // 阻塞等待上限弹窗出现（120 提醒 / 150 上限），超时 2 秒自动返回
-      const dialog = await this.waitFor(() => document.querySelector(BOSS.limitDialog), 2000, 400);
-      if (!Delivery.isCurrent(run, true)) return false;
-      if (!dialog) return false;
+    // 每轮都先看限制提醒，再看发送结果，避免漏掉迟到的上限提示。
+    async waitForChatResult(run) {
+      for (let step = 0; step <= 2; step++) {
+        const result = await this.waitFor(() => findLimitDialog() || (findGreetingClose() && "sent"), 8000);
+        if (!result || !Delivery.isCurrent(run, true)) return null;
+        if (result === "sent") return "sent";
 
-      const bodyText = dialog.querySelector(BOSS.limitDialogBody)?.textContent || "";
-      const is150Limit = BOSS.limitReachedTexts.some((text) => bodyText.includes(text));
-      const sureBtn = dialog.querySelector(BOSS.dialogConfirm);
-      if (sureBtn) sureBtn.click();
-
-      // 可能还有第二层弹窗
-      await this.delay(400);
-      if (!Delivery.isCurrent(run, true)) return is150Limit;
-      const second = document.querySelector(BOSS.limitDialog);
-      if (second) {
-        const btn2 = second.querySelector(BOSS.dialogConfirm);
-        if (btn2) btn2.click();
+        const body = result.querySelector(BOSS.limitDialogBody)?.textContent || "";
+        const reached = BOSS.limitReachedTexts.some((text) => body.includes(text));
+        const confirm = result.querySelector(BOSS.dialogConfirm);
+        if (step < 2) confirm?.click();
+        if (reached) return "limit";
+        if (!confirm || step === 2) return null;
+        await this.delay(400);
       }
-      return is150Limit;
     },
 
     async handleGreetingModal(companyName, companyLogo, jobTitle, run) {
-      // 阻塞等待"留在此页"按钮出现（无渐入动画，直接等 DOM 就绪，超时 5 秒）
-      let btn = await this.waitFor(() =>
-        [...document.querySelectorAll(BOSS.dialogCancel)]
-          .find((b) => b.textContent.trim() === BOSS.stayOnPageText),
-        5000, 300
-      );
-      if (!btn || !Delivery.isCurrent(run, true)) return false;
-
-      // 按钮出现即确认投递成功，立即更新计数（同步，保证外层限流判断正确）
+      // 只在确认成功时记一次，关闭弹窗的重试不重复计数。
       const today = new Date().toLocaleDateString();
       if (!Delivery.recordSuccess(run)) return false;
 
@@ -5401,14 +5447,19 @@
         }
       }, 0);
 
-      // 重试点击：等 200ms 稳定后点击，若按钮仍在则重试（最多 3 次）
-      for (let attempt = 0; attempt < 3 && btn; attempt++) {
-        await this.delay(attempt === 0 ? 200 : 300);
-        if (!Delivery.isCurrent(run, true)) break;
-        btn.click();
+      // 动画或重新渲染可能换掉按钮，每次点击前重新定位。
+      await this.delay(200);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!Delivery.isCurrent(run, true)) return true;
+        const close = findGreetingClose();
+        if (!close) return true;
+        close.click();
         await this.delay(300);
-        btn = [...document.querySelectorAll(BOSS.dialogCancel)]
-          .find((b) => b.textContent.trim() === BOSS.stayOnPageText);
+      }
+      if (findGreetingClose()) {
+        this.log("已确认发送，但沟通弹窗未关闭，已停止投递，请手动关闭");
+        run.failed = true;
+        stopProcess(run);
       }
       return true;
     },

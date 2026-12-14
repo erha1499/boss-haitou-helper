@@ -49,6 +49,121 @@ test("之前沟通过的岗位跳过并记下来", async () => {
   }
 });
 
+test("沟通弹窗改了类名、按钮嵌套文字时只点留在此页，重试不重复计数", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)], storage: { zdlTargetCount: "1" } });
+  try {
+    const doc = page.document;
+    const clicks = [];
+    const dialog = doc.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.innerHTML = '<footer><button><span>留在</span> 此页</button><button>继续沟通</button></footer>';
+    dialog.addEventListener("click", (event) => {
+      clicks.push(event.target.closest("button").textContent.trim());
+      if (clicks.length === 1) dialog.innerHTML = dialog.innerHTML;
+      else dialog.remove();
+    });
+    doc.querySelector(".op-btn-chat").addEventListener("click", () => doc.body.append(dialog));
+    const lines = await page.run();
+    assert.deepEqual(clicks, ["留在 此页", "留在 此页"], lines.join("\n"));
+    assert.equal(dialog.isConnected, false);
+    assert.equal(page.stats().dailyCount, 1);
+    assert.deepEqual(page.contacted(), ["job1"]);
+    assert.deepEqual(page.chats, ["job1"]);
+  } finally {
+    page.close();
+  }
+});
+
+test("延迟出现的无类名弹窗可以通过相邻按钮识别，忽略零宽字符", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" })], storage: { zdlTargetCount: "1" } });
+  try {
+    const doc = page.document;
+    const footer = doc.createElement("footer");
+    footer.innerHTML = "<a>留在&#8203;此页</a><a>继续沟通</a>";
+    footer.firstElementChild.onclick = () => footer.remove();
+    doc.querySelector(".op-btn-chat").onclick = () => page.window.setTimeout(() => doc.body.append(footer), 3500);
+    await page.run();
+    assert.equal(page.stats().dailyCount, 1);
+    assert.equal(footer.isConnected, false);
+  } finally {
+    page.close();
+  }
+});
+
+test("开始时已有上一次的成功弹窗，停止且不归给新岗位", async () => {
+  const page = await openFakeBoss({ jobs: [job(1)] });
+  try {
+    page.document.body.insertAdjacentHTML("beforeend", '<div class="greet-boss-dialog"><a>留在此页</a><a>继续沟通</a></div>');
+    const lines = await page.run();
+    assert.deepEqual(page.chats, []);
+    assert.equal(page.stats().dailyCount, 0);
+    assert.ok(hasLog(lines, /上一次的沟通弹窗未关闭/), lines.join("\n"));
+  } finally {
+    page.close();
+  }
+});
+
+test("旧弹窗隐藏或无关弹窗也有留在此页时，不点击也不计数", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" })] });
+  try {
+    const doc = page.document;
+    const box = doc.createElement("div");
+    box.innerHTML = '<div class="greet-boss-dialog" style="display:none"><a class="default-btn cancel-btn">留在此页</a><a>继续沟通</a></div>'
+      + '<div role="dialog"><button class="default-btn cancel-btn">留在此页</button><button>离开</button></div>';
+    let clicks = 0;
+    box.onclick = () => clicks++;
+    doc.body.append(box);
+    const lines = await page.run();
+    assert.equal(clicks, 0);
+    assert.equal(page.stats().dailyCount, 0);
+    assert.deepEqual(page.contacted(), []);
+    assert.ok(hasLog(lines, /未确认投递成功/), lines.join("\n"));
+  } finally {
+    page.close();
+  }
+});
+
+test("成功弹窗关不掉时只记本次，停止处理后续岗位", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)] });
+  try {
+    const doc = page.document;
+    doc.querySelector(".op-btn-chat").addEventListener("click", () => {
+      doc.body.insertAdjacentHTML("beforeend", '<div class="greet-boss-dialog"><div class="greet-boss-header"><h3>已向BOSS发送消息</h3></div>'
+        + '<div class="greet-boss-footer"><a class="default-btn cancel-btn">留在此页</a><a class="default-btn sure-btn">继续沟通</a></div></div>');
+    });
+    const lines = await page.run();
+    assert.deepEqual(page.chats, ["job1"]);
+    assert.equal(page.stats().dailyCount, 1);
+    assert.deepEqual(page.contacted(), ["job1"]);
+    assert.ok(hasLog(lines, /弹窗未关闭/), lines.join("\n"));
+  } finally {
+    page.close();
+  }
+});
+
+test("提醒后第二层出现 150 次上限时停止，不计数", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)] });
+  try {
+    const doc = page.document;
+    const dialog = doc.createElement("div");
+    dialog.className = "chat-block-dialog";
+    dialog.innerHTML = '<div class="chat-block-body">已沟通120次</div><a class="default-btn sure-btn">知道了</a>';
+    dialog.querySelector("a").onclick = () => {
+      const body = dialog.querySelector(".chat-block-body");
+      if (body.textContent.includes("150")) dialog.remove();
+      else body.textContent = "今日沟通已达150次上限";
+    };
+    doc.querySelector(".op-btn-chat").onclick = () => page.window.setTimeout(() => doc.body.append(dialog), 3000);
+    const lines = await page.run();
+    assert.deepEqual(page.chats, ["job1"]);
+    assert.equal(page.stats().dailyCount, 0);
+    assert.equal(dialog.isConnected, false);
+    assert.ok(hasLog(lines, /150次上限，自动停止/), lines.join("\n"));
+  } finally {
+    page.close();
+  }
+});
+
 test("遇到 BOSS 150 次上限弹窗时停止，不计数", async () => {
   const page = await openFakeBoss({ jobs: [job(1, { onChat: "limit" }), job(2)] });
   try {
