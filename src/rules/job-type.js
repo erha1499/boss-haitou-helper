@@ -115,7 +115,43 @@ export function descYearsRequirement(desc) {
   return best;
 }
 
-// 返回 { kind: "years" | "soft" | "unknown", label, evidence, bucket?, types? }
+const notIntern = (text, m) => /试用期/.test(text.slice(Math.max(0, m.index - 12), m.index))
+  || /(?:指导|带领|培养|管理|带教|辅导|培训)[^，,。；;！!\n]{0,4}$/.test(text.slice(Math.max(0, m.index - 10), m.index));
+
+export const onlyIntern = ({ types }) => types.length === 1 && types[0] === "intern";
+
+// 单选实习时，明确拒绝实习的文案优先。日薪、出勤、周期各算一种线索，
+// 同一个标签在卡片和详情各出现一次仍只算一次。
+const INTERN_EXCLUDED = /(?:不(?:接受|接收|招收?|考虑|需要|提供|支持|开放|是|要)|拒绝|非)(?:在校生?|任何|学生|招收)?实习(?:生|岗)?|实习生?(?:勿投|勿扰|不招|不考虑)/;
+const REGULAR_ONLY = /(?:只|仅)(?:招收?|接受|考虑|限)?(?:全职|正式)(?!实习)|(?:正式|全职|社招)岗位?/;
+const INTERN_OFFER = /实习(?:生|岗位?|期|时长|周期|时间)|(?:招收?|招聘|接受|可长期|能够|能保证)实习|实习(?:至少|不少于|满)?\s*[\d一二三四五六]+\s*个月/g;
+
+function checkInternship(title, tags, desc, salary) {
+  const text = [title, ...tags, desc].join("，").replace(/\s+/g, "");
+  const excluded = text.match(INTERN_EXCLUDED) || text.match(REGULAR_ONLY);
+  if (excluded) return { ok: false, reason: `排除实习或明确为正式岗「${excluded[0]}」` };
+
+  const experience = (s, m) => notIntern(s, m) || /^(?:经验|经历|实践)/.test(s.slice(m.index + m[0].length));
+  if (findSignal(title, JT_TITLE_INTERN, experience)) return { ok: true, reason: `职位名「${title}」` };
+  const tag = tags.find((t) => /^(?:实习|实习生|实习岗|实习工作)$/.test(t.trim()));
+  if (tag) return { ok: true, reason: `标签「${tag}」` };
+  const hit = findSignal(desc, INTERN_OFFER, experience);
+  if (hit) return { ok: true, reason: `详情${snippetAt(desc, hit.index, hit[0].length)}` };
+
+  if (/校招|校园招聘|春招|秋招|社招|社会招聘|兼职|全职|正式工/.test(text)) {
+    return { ok: false, reason: "标明其他岗位类型，未明确招实习生" };
+  }
+  const weekly = tags.find((t) => /^[1-7]\s*天\s*\/\s*周$/.test(t.trim()))
+    || desc.match(/(?:每周|一周)(?:至少|不少于|到岗|出勤)\s*[1-7一二三四五六七]\s*天/)?.[0];
+  const months = tags.find((t) => /^[1-9]\d*\s*个月$/.test(t.trim()));
+  const daily = /元\s*\/\s*[天日]/.test(salary) && salary;
+  const clues = [daily, weekly, months].filter(Boolean);
+  return clues.length >= 2
+    ? { ok: true, reason: clues.map((s) => `「${s}」`).join("、") }
+    : { ok: false, reason: "未找到明确的实习依据" };
+}
+
+// 返回 { kind: "years" | "soft" | "unknown", label, evidence, bucket?, types?, internship? }
 // years：写明了年限要求，属于硬性条件；soft：实习/校招/经验不限/社招等类型信号，命中任一勾选项即可。
 export function classifyJob({ title = "", tags = [], desc = "", salary = "" }) {
   const soft = new Map();
@@ -140,9 +176,6 @@ export function classifyJob({ title = "", tags = [], desc = "", salary = "" }) {
   if (findSignal(title, JT_CAMPUS_TITLE)) addSoft("campus", `职位名「${title}」`);
   let descYears = null;
   if (desc) {
-    // 正式岗的“试用期…可转正”，以及高级岗的“指导实习生”“带领新人和实习生”，都不是实习信号
-    const notIntern = (text, m) => /试用期/.test(text.slice(Math.max(0, m.index - 12), m.index))
-      || /(?:指导|带领|培养|管理|带教|辅导|培训)[^，,。；;！!\n]{0,4}$/.test(text.slice(Math.max(0, m.index - 10), m.index));
     [["intern", JT_DESC_INTERN, notIntern], ["campus", JT_CAMPUS], ["social", JT_SOCIAL], ["open", JT_OPEN]].forEach(([type, regex, guard]) => {
       const hit = findSignal(desc, regex, guard);
       if (hit) addSoft(type, `详情：${snippetAt(desc, hit.index, hit[0].length)}`);
@@ -159,12 +192,13 @@ export function classifyJob({ title = "", tags = [], desc = "", salary = "" }) {
     const bucket = yearsBucket(hard.years);
     return { kind: "years", bucket, label: `社招·${JOB_YEARS_LABEL[bucket]}`, evidence: hard.evidence };
   }
+  const internship = checkInternship(title, tags, desc, salary);
   if (soft.size > 1) soft.delete("open");
   if (soft.size) {
     const types = [...soft.keys()];
-    return { kind: "soft", types, label: types.map((t) => JOB_SIGNAL_LABEL[t]).join("/"), evidence: soft.get(types[0]) };
+    return { kind: "soft", types, label: types.map((t) => JOB_SIGNAL_LABEL[t]).join("/"), evidence: soft.get(types[0]), internship };
   }
-  return { kind: "unknown", label: "未标明", evidence: "" };
+  return { kind: "unknown", label: "未标明", evidence: "", internship };
 }
 
 // filter 为 normalizeJobTypeFilter 的结果：{ types: [...], years: [...], degree }
@@ -172,8 +206,10 @@ export const isJobTypeFilterActive = (filter) => filter.types.length < JOB_TYPES
   || (filter.types.includes("social") && filter.years.length < JOB_YEARS.length)
   || !!activeDegree(filter);
 
-export function jobTypeMatches(result, { types, years }) {
+export function jobTypeMatches(result, filter) {
+  const { types, years } = filter;
   if (result.kind === "years") return types.includes("social") && years.includes(result.bucket);
+  if (onlyIntern(filter)) return result.internship?.ok === true;
   if (result.kind === "soft") {
     return result.types.some((t) => t === "open"
       || (t === "social" ? types.includes("social") && years.includes("none") : types.includes(t)));

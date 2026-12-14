@@ -9,7 +9,7 @@ import { DELIVERY_LOCK_NAME, Delivery } from "./delivery.js";
 import { ExpectTabs } from "./expect-tabs.js";
 import { coarseExplain, coarseRejectReason, hasFilterRules, jobTypeAccepted, jobTypeFilterActive, readCardInfo } from "./filters.js";
 import { industryBatches } from "./rules/industries.js";
-import { classifyJob, degreeRejectBy } from "./rules/job-type.js";
+import { classifyJob, degreeRejectBy, onlyIntern } from "./rules/job-type.js";
 import { describeRecommendFilters, recommendFilters } from "./rules/recommend-filter.js";
 import { isSalaryFilterActive } from "./rules/salary.js";
 import { keywordSnippet, matchKeyword } from "./rules/keywords.js";
@@ -332,10 +332,12 @@ export const Core = {
       });
       const degree = degreeRejectBy(detailTags.length ? [...(item.tags || []), ...detailTags] : item.tags || [], state.jobTypeFilter);
       if (degree) return skip(`学历要求"${degree}"`, `学历要求"${degree}"`, true);
+      const internship = onlyIntern(state.jobTypeFilter) && jobType.internship;
       if (!jobTypeAccepted(jobType)) {
+        if (internship) return skip(internship.reason, "实习条件不符", true);
         return skip(`岗位类型"${jobType.label}"不在投递范围${jobType.evidence ? `（${jobType.evidence}）` : ""}`, `岗位类型"${jobType.label}"`, true);
       }
-      matchReason = `类型"${jobType.label}"`;
+      matchReason = internship ? `实习依据 ${internship.reason}` : `类型"${jobType.label}"`;
     }
     if (state.detailBlockedTags.length || state.detailRequiredTags.length || state.detailOptionalTags.length) {
       // 判断用小写文本，日志片段从原文截取（关键词正则不区分大小写，命中位置一致）
@@ -361,7 +363,7 @@ export const Core = {
 
         const missedRequired = state.detailRequiredTags.find((kw) => !matchKeyword(wideText, kw));
         if (missedRequired) return skip(`缺少必须词"${missedRequired}"`, `缺少"${missedRequired}"`, true);
-        if (state.detailRequiredTags.length) matchReason = `必须"${state.detailRequiredTags.join("、")}"`;
+        if (state.detailRequiredTags.length) matchReason = [matchReason, `必须"${state.detailRequiredTags.join("、")}"`].filter(Boolean).join("；");
 
         if (state.detailOptionalTags.length) {
           const matchedOptional = state.detailOptionalTags.filter((kw) => matchKeyword(wideText, kw));
@@ -732,21 +734,36 @@ export const Core = {
     return !!ready;
   },
 
-  // 每轮都先看限制提醒，再看发送结果，避免漏掉迟到的上限提示。
-  async waitForChatResult(run) {
-    for (let step = 0; step <= 2; step++) {
-      const result = await this.waitFor(() => findLimitDialog() || (findGreetingClose() && "sent"), 8000);
-      if (!result || !Delivery.isCurrent(run, true)) return null;
-      if (result === "sent") return "sent";
+  async dismissReminder(run, quota) {
+    if (!Delivery.isCurrent(run) || !quota.confirm) return false;
+    this.log("BOSS 提醒：已沟通 120 位，还剩 30 次");
+    quota.confirm.click();
+    // 等动画结束，不能在同一个提醒上反复点击。第二层可能直接换成上限提示。
+    return this.waitFor(() => findLimitDialog()?.kind !== "reminder", 2000, 150);
+  },
 
-      const body = result.querySelector(BOSS.limitDialogBody)?.textContent || "";
-      const reached = BOSS.limitReachedTexts.some((text) => body.includes(text));
-      const confirm = result.querySelector(BOSS.dialogConfirm);
-      if (step < 2) confirm?.click();
-      if (reached) return "limit";
-      if (!confirm || step === 2) return null;
-      await this.delay(400);
+  // 提醒不代表本次已发送，点“好”后仍要等明确的发送结果。
+  async waitForChatResult(run) {
+    for (let step = 0; step < 2; step++) {
+      const result = await this.waitFor(() => {
+        const quota = findLimitDialog();
+        if (!quota) return findGreetingClose() && { kind: "sent" };
+        return quota.kind === "limit" || quota.confirm ? quota : null;
+      }, 8000);
+      if (!Delivery.isCurrent(run, true)) return null;
+      if (result?.kind === "sent") return "sent";
+      if (result?.kind === "limit") {
+        result.confirm?.click();
+        return "limit";
+      }
+      if (!result || step || !await this.dismissReminder(run, result)) break;
     }
+    if (findLimitDialog()) {
+      this.log("沟通提示未关闭，已停止投递，请手动处理");
+      run.failed = true;
+      stopProcess(run);
+    }
+    return null;
   },
 
   async handleGreetingModal(companyName, companyLogo, jobTitle, run) {
@@ -781,11 +798,14 @@ export const Core = {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (!Delivery.isCurrent(run, true)) return true;
       const close = findGreetingClose();
-      if (!close) return true;
+      if (!close) break;
       close.click();
       await this.delay(300);
     }
-    if (findGreetingClose()) {
+    // 有时先显示发送成功，关掉后才露出额度提醒。
+    const quota = findLimitDialog();
+    if (quota?.kind === "reminder") await this.dismissReminder(run, quota);
+    if (findGreetingClose() || findLimitDialog()) {
       this.log("已确认发送，但沟通弹窗未关闭，已停止投递，请手动关闭");
       run.failed = true;
       stopProcess(run);

@@ -89,7 +89,7 @@ test("岗位类型是否在投递范围", () => {
   assert.equal(isJobTypeFilterActive(normalizeJobTypeFilter(null)), false);
   assert.equal(jobTypeMatches(classifyJob({ title: "后端实习" }), internOnly), true);
   assert.equal(jobTypeMatches(classifyJob({ title: "后端", tags: ["1-3年"] }), internOnly), false);
-  assert.equal(jobTypeMatches(classifyJob({ title: "后端" }), internOnly), true);
+  assert.equal(jobTypeMatches(classifyJob({ title: "后端" }), internOnly), false);
 
   const social1to3 = normalizeJobTypeFilter({ types: ["social"], years: ["y0_1", "y1_3"] });
   assert.equal(jobTypeMatches(classifyJob({ title: "后端", tags: ["1-3年"] }), social1to3), true);
@@ -132,8 +132,29 @@ test("英文的实习经历、加分项不算年限要求", () => {
   assert.equal(kindOf({ title: "Backend Engineer", desc: "3 years of experience preferred" }), "unknown");
 });
 
-test("没标类型、“经验不限”的岗位不管选了什么类型都照常收集", () => {
-  const filters = [["intern"], ["campus"], ["social"]].map((types) => normalizeJobTypeFilter({ types, years: ["y1_3"] }));
+test("单选实习必须有明确依据，弱线索不能重复计算", () => {
+  const filter = normalizeJobTypeFilter({ types: ["intern"] });
+  for (const info of [
+    { title: "后端开发实习", tags: ["在校/应届"] },
+    { title: "Software Engineer Intern", tags: ["1年以内"] },
+    { title: "暑期实习生（2027届校招）" },
+    { tags: ["实习"] }, { desc: "招聘实习生" }, { desc: "实习期三个月" },
+    { tags: ["4天/周", "6个月"] }, { salary: "200元/天", tags: ["3个月"] },
+    { salary: "180-220元/天", desc: "每周至少4天到岗" },
+  ]) assert.ok(jobTypeMatches(classifyJob(info), filter), JSON.stringify(info));
+  for (const info of [
+    {}, { tags: ["经验不限"] }, { desc: "经验不限，正式全职岗位" }, { tags: ["3个月", "3个月"] },
+    { salary: "200元/天" }, { tags: ["在校/应届", "4天/周"] }, { desc: "表现好可转正" },
+    { title: "校招 Java", desc: "每周至少4天到岗", salary: "200元/天" },
+    { title: "开发实习生", desc: "只招全职，不招实习生" },
+    { title: "实习生", desc: "不接受 实习生" }, { title: "Java 实习", desc: "需要3年以上工作经验" },
+    { desc: "指导实习生" }, { desc: "有实习经验优先" }, { desc: "试用期后可转正" },
+    { title: "兼职开发", tags: ["4天/周", "6个月"] },
+  ]) assert.equal(jobTypeMatches(classifyJob(info), filter), false, JSON.stringify(info));
+});
+
+test("其他类型组合保持原有未标明和经验不限的匹配规则", () => {
+  const filters = [["intern", "campus"], ["campus"], ["social"]].map((types) => normalizeJobTypeFilter({ types, years: ["y1_3"] }));
   for (const filter of filters) {
     assert.equal(jobTypeMatches(classifyJob({ title: "后端开发" }), filter), true);
     assert.equal(jobTypeMatches(classifyJob({ title: "后端开发", tags: ["经验不限"] }), filter), true);

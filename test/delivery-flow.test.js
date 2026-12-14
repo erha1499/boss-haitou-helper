@@ -141,6 +141,137 @@ test("成功弹窗关不掉时只记本次，停止处理后续岗位", async ()
   }
 });
 
+test("单选实习先收集再看详情，不给全职、校招、类型不明的岗位发消息", async () => {
+  const jobs = [
+    job(1, { tags: ["经验不限"], desc: "正式全职岗位，不接受实习生" }),
+    job(2, { tags: ["本科"] }),
+    job(3, { title: "校招 Java 开发", tags: ["应届生"], desc: "每周至少4天到岗" }),
+    job(4, { tags: ["3个月"] }),
+    job(5, { title: "Java实习生", tags: ["经验不限"], desc: "只招全职，不招实习生" }),
+    job(6, { tags: ["经验不限"], desc: "招聘实习生，熟悉 Java" }),
+    job(7, { tags: ["4天/周", "6个月"] }),
+  ];
+  const storage = { zdlJobTypeFilter: { types: ["intern"] }, zdlTargetCount: "2", detailRequiredTags: ["Java"] };
+  const page = await openFakeBoss({ jobs, storage });
+  try {
+    const lines = await page.run();
+    assert.deepEqual(page.chats, ["job6", "job7"], lines.join("\n"));
+    assert.ok(hasLog(lines, /未找到明确的实习依据/));
+    assert.ok(hasLog(lines, /实习依据.*实习生/));
+    assert.ok(hasLog(lines, /实习依据.*4天.*6个月/));
+    assert.equal(page.stats().dailyCount, 2);
+  } finally {
+    page.close();
+  }
+});
+
+const quotaNotice = "<h3>温馨提示</h3><p>您今天已与<b>120</b>位 BOSS 沟通，还剩 30 次沟通机会哦</p>";
+
+test("120 位提醒改版且无类名，点击好后才出现成功弹窗，只记一次", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" })], storage: { zdlTargetCount: "1" } });
+  try {
+    const doc = page.document;
+    const clicks = [];
+    const other = doc.createElement("div");
+    other.setAttribute("role", "dialog");
+    other.innerHTML = "<h3>温馨提示</h3><p>还有 150 积分</p><button>好</button>";
+    other.onclick = () => clicks.push("无关");
+    doc.body.append(other);
+    doc.querySelector(".op-btn-chat").onclick = () => {
+      const box = doc.createElement("section");
+      box.innerHTML = quotaNotice + "<footer><button><span>好</span></button></footer>";
+      box.querySelector("button").onclick = () => {
+        clicks.push("好");
+        page.window.setTimeout(() => {
+          box.remove();
+          const greet = doc.createElement("div");
+          greet.className = "greet-boss-dialog";
+          greet.innerHTML = "<a>留在此页</a><a>继续沟通</a>";
+          greet.firstElementChild.onclick = () => { clicks.push("留在此页"); greet.remove(); };
+          doc.body.append(greet);
+        }, 650);
+      };
+      doc.body.append(box);
+    };
+    const lines = await page.run();
+    assert.deepEqual(clicks, ["好", "留在此页"], lines.join("\n"));
+    assert.equal(page.stats().dailyCount, 1);
+    assert.deepEqual(page.contacted(), ["job1"]);
+    assert.ok(hasLog(lines, /还剩 30 次/));
+    assert.deepEqual(page.errors, []);
+  } finally {
+    page.close();
+  }
+});
+
+test("先成功再显示 120 位提醒，关掉两个弹窗后正常处理下一岗", async () => {
+  const page = await openFakeBoss({ jobs: [job(1), job(2)], storage: { zdlTargetCount: "2" } });
+  try {
+    const doc = page.document;
+    let shown = false;
+    let closed = 0;
+    doc.addEventListener("click", (event) => {
+      if (shown || !event.target.matches(".greet-dialog .cancel-btn")) return;
+      shown = true;
+      const box = doc.createElement("div");
+      box.className = "chat-block-dialog";
+      box.innerHTML = quotaNotice + "<span>好</span>";
+      box.lastElementChild.onclick = () => { closed++; box.remove(); };
+      doc.body.append(box);
+    }, true);
+    const lines = await page.run();
+    assert.equal(closed, 1, lines.join("\n"));
+    assert.deepEqual(page.chats, ["job1", "job2"]);
+    assert.equal(page.stats().dailyCount, 2);
+  } finally {
+    page.close();
+  }
+});
+
+test("只有 120 位提醒时点好，不把提醒当作投递成功或达到上限", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)], storage: { zdlTargetCount: "1" } });
+  try {
+    const doc = page.document;
+    let clicked = 0;
+    doc.querySelector(".op-btn-chat").addEventListener("click", () => {
+      const box = doc.createElement("div");
+      box.setAttribute("role", "alertdialog");
+      box.innerHTML = quotaNotice + '<div role="button">好</div>';
+      box.lastElementChild.onclick = () => { clicked++; box.remove(); };
+      doc.body.append(box);
+    }, { once: true });
+    const lines = await page.run();
+    assert.equal(clicked, 1);
+    assert.deepEqual(page.chats, ["job1", "job2"]);
+    assert.deepEqual(page.contacted(), ["job2"]);
+    assert.equal(page.stats().dailyCount, 1);
+    assert.ok(hasLog(lines, /未确认投递成功/));
+  } finally {
+    page.close();
+  }
+});
+
+test("旧版限制容器里出现其他操作时不点主按钮，不继续沟通", async () => {
+  const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)] });
+  try {
+    let clicks = 0;
+    const doc = page.document;
+    doc.querySelector(".op-btn-chat").onclick = () => {
+      const box = doc.createElement("div");
+      box.className = "chat-block-dialog";
+      box.innerHTML = '<p>请确认操作</p><a class="default-btn sure-btn">继续</a>';
+      box.onclick = () => clicks++;
+      doc.body.append(box);
+    };
+    await page.run();
+    assert.equal(clicks, 0);
+    assert.deepEqual(page.chats, ["job1"]);
+    assert.equal(page.stats().dailyCount, 0);
+  } finally {
+    page.close();
+  }
+});
+
 test("提醒后第二层出现 150 次上限时停止，不计数", async () => {
   const page = await openFakeBoss({ jobs: [job(1, { onChat: "none" }), job(2)] });
   try {

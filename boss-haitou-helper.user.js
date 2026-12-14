@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         boss海投助手
 // @namespace    https://github.com/erha1499
-// @version      2.7.1
+// @version      2.7.2
 // @description  BOSS 直聘批量筛选与自动沟通：岗位类型、关键词、薪资、招聘者多层筛选，实时预览筛选结果。安装后打开 BOSS 直聘「职位」页使用
 // @author       erha1499
 // @match        https://www.zhipin.com/*
@@ -91,10 +91,8 @@
 
     // 点“立即沟通”后的弹窗
     limitDialog: ".chat-block-dialog",
-    limitDialogBody: ".chat-block-body",
-    limitReachedTexts: ["150", "休息一下", "无法进行沟通"], // 弹窗正文含其一表示今日已达上限
-    dialogConfirm: ".default-btn.sure-btn",
-    greetingDialog: '.greet-boss-dialog, dialog, [role="dialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
+    limitAcknowledge: ["好", "好的", "知道了", "我知道了", "确定"],
+    chatDialog: '.chat-block-dialog, dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
     greetingTitle: ".greet-boss-header h3, h2, h3, [role=heading]",
     greetingTitleText: "已向BOSS发送消息",
     greetingAction: 'a, button, [role="button"], .cancel-btn, .sure-btn',
@@ -116,13 +114,57 @@
   const label = (el) => normalize(el.innerText ?? el.textContent);
   const matches = (el, text) => label(el) === text && visible(el);
 
+  // 只识别沟通额度文案。不能仅凭“温馨提示”、数字 150 或一个“好”按钮确认。
+  function quotaKind(text) {
+    if (/已与120位BOSS沟通[，,。！!]?还剩30次沟通机会|已沟通120次/i.test(text)) return "reminder";
+    if (/已与150位BOSS沟通|沟通.{0,12}(?:已达(?:到)?(?:150次)?上限|次数已用完)|(?:今天|今日).{0,10}无法进行沟通/i.test(text)) return "limit";
+    return null;
+  }
+
+  function acknowledgement(dialog) {
+    const acceptable = (el) => BOSS.limitAcknowledge.includes(label(el)) && visible(el)
+      && !el.matches(':disabled, [aria-disabled="true"]');
+    return [...dialog.querySelectorAll(BOSS.greetingAction)].find(acceptable)
+      || [...dialog.querySelectorAll("span, div")].find((el) =>
+        !el.childElementCount && !el.closest(BOSS.greetingAction) && acceptable(el));
+  }
+
   function findLimitDialog() {
-    return [...document.querySelectorAll(BOSS.limitDialog)].find(visible);
+    let pending = null;
+    for (const dialog of document.querySelectorAll(BOSS.chatDialog)) {
+      if (!visible(dialog)) continue;
+      const text = label(dialog);
+      const kind = quotaKind(text);
+      if (kind) {
+        const confirm = acknowledgement(dialog);
+        if (confirm || kind === "limit") return { kind, confirm };
+        pending = { kind };
+        continue;
+      }
+      // 旧版容器也用来提示其他限制，不能随意点它的主按钮。
+      if (dialog.matches(BOSS.limitDialog)) {
+        if (/休息一下|无法进行沟通/.test(text)) return { kind: "limit", confirm: acknowledgement(dialog) };
+        return { kind: "unknown" };
+      }
+    }
+
+    // 外层类名和按钮标签都变了时，从标题往上找同时包含正文和按钮的小容器。
+    if (!document.body.textContent.includes("温馨提示")) return pending;
+    for (const title of document.querySelectorAll("h2, h3, h4, [role=heading], div, span, p")) {
+      if (normalize(title.textContent) !== "温馨提示" || !visible(title)) continue;
+      for (let box = title.parentElement; box && box !== document.body; box = box.parentElement) {
+        const text = label(box);
+        if (text.length > 160) break;
+        const kind = quotaKind(text);
+        if (kind) return { kind, confirm: acknowledgement(box) };
+      }
+    }
+    return pending;
   }
 
   // 限制提醒也会使用 cancel-btn。只认同一可见弹窗内的按钮组合或发送成功标题。
   function findGreetingClose() {
-    for (const dialog of document.querySelectorAll(BOSS.greetingDialog)) {
+    for (const dialog of document.querySelectorAll(BOSS.chatDialog)) {
       if (dialog.closest(BOSS.limitDialog) || !visible(dialog)) continue;
       const actions = [...dialog.querySelectorAll(BOSS.greetingAction)];
       const button = (text) => actions.find((el) => matches(el, text))
@@ -510,7 +552,43 @@
     return best;
   }
 
-  // 返回 { kind: "years" | "soft" | "unknown", label, evidence, bucket?, types? }
+  const notIntern = (text, m) => /试用期/.test(text.slice(Math.max(0, m.index - 12), m.index))
+    || /(?:指导|带领|培养|管理|带教|辅导|培训)[^，,。；;！!\n]{0,4}$/.test(text.slice(Math.max(0, m.index - 10), m.index));
+
+  const onlyIntern = ({ types }) => types.length === 1 && types[0] === "intern";
+
+  // 单选实习时，明确拒绝实习的文案优先。日薪、出勤、周期各算一种线索，
+  // 同一个标签在卡片和详情各出现一次仍只算一次。
+  const INTERN_EXCLUDED = /(?:不(?:接受|接收|招收?|考虑|需要|提供|支持|开放|是|要)|拒绝|非)(?:在校生?|任何|学生|招收)?实习(?:生|岗)?|实习生?(?:勿投|勿扰|不招|不考虑)/;
+  const REGULAR_ONLY = /(?:只|仅)(?:招收?|接受|考虑|限)?(?:全职|正式)(?!实习)|(?:正式|全职|社招)岗位?/;
+  const INTERN_OFFER = /实习(?:生|岗位?|期|时长|周期|时间)|(?:招收?|招聘|接受|可长期|能够|能保证)实习|实习(?:至少|不少于|满)?\s*[\d一二三四五六]+\s*个月/g;
+
+  function checkInternship(title, tags, desc, salary) {
+    const text = [title, ...tags, desc].join("，").replace(/\s+/g, "");
+    const excluded = text.match(INTERN_EXCLUDED) || text.match(REGULAR_ONLY);
+    if (excluded) return { ok: false, reason: `排除实习或明确为正式岗「${excluded[0]}」` };
+
+    const experience = (s, m) => notIntern(s, m) || /^(?:经验|经历|实践)/.test(s.slice(m.index + m[0].length));
+    if (findSignal(title, JT_TITLE_INTERN, experience)) return { ok: true, reason: `职位名「${title}」` };
+    const tag = tags.find((t) => /^(?:实习|实习生|实习岗|实习工作)$/.test(t.trim()));
+    if (tag) return { ok: true, reason: `标签「${tag}」` };
+    const hit = findSignal(desc, INTERN_OFFER, experience);
+    if (hit) return { ok: true, reason: `详情${snippetAt(desc, hit.index, hit[0].length)}` };
+
+    if (/校招|校园招聘|春招|秋招|社招|社会招聘|兼职|全职|正式工/.test(text)) {
+      return { ok: false, reason: "标明其他岗位类型，未明确招实习生" };
+    }
+    const weekly = tags.find((t) => /^[1-7]\s*天\s*\/\s*周$/.test(t.trim()))
+      || desc.match(/(?:每周|一周)(?:至少|不少于|到岗|出勤)\s*[1-7一二三四五六七]\s*天/)?.[0];
+    const months = tags.find((t) => /^[1-9]\d*\s*个月$/.test(t.trim()));
+    const daily = /元\s*\/\s*[天日]/.test(salary) && salary;
+    const clues = [daily, weekly, months].filter(Boolean);
+    return clues.length >= 2
+      ? { ok: true, reason: clues.map((s) => `「${s}」`).join("、") }
+      : { ok: false, reason: "未找到明确的实习依据" };
+  }
+
+  // 返回 { kind: "years" | "soft" | "unknown", label, evidence, bucket?, types?, internship? }
   // years：写明了年限要求，属于硬性条件；soft：实习/校招/经验不限/社招等类型信号，命中任一勾选项即可。
   function classifyJob({ title = "", tags = [], desc = "", salary = "" }) {
     const soft = new Map();
@@ -535,9 +613,6 @@
     if (findSignal(title, JT_CAMPUS_TITLE)) addSoft("campus", `职位名「${title}」`);
     let descYears = null;
     if (desc) {
-      // 正式岗的“试用期…可转正”，以及高级岗的“指导实习生”“带领新人和实习生”，都不是实习信号
-      const notIntern = (text, m) => /试用期/.test(text.slice(Math.max(0, m.index - 12), m.index))
-        || /(?:指导|带领|培养|管理|带教|辅导|培训)[^，,。；;！!\n]{0,4}$/.test(text.slice(Math.max(0, m.index - 10), m.index));
       [["intern", JT_DESC_INTERN, notIntern], ["campus", JT_CAMPUS], ["social", JT_SOCIAL], ["open", JT_OPEN]].forEach(([type, regex, guard]) => {
         const hit = findSignal(desc, regex, guard);
         if (hit) addSoft(type, `详情：${snippetAt(desc, hit.index, hit[0].length)}`);
@@ -554,12 +629,13 @@
       const bucket = yearsBucket(hard.years);
       return { kind: "years", bucket, label: `社招·${JOB_YEARS_LABEL[bucket]}`, evidence: hard.evidence };
     }
+    const internship = checkInternship(title, tags, desc, salary);
     if (soft.size > 1) soft.delete("open");
     if (soft.size) {
       const types = [...soft.keys()];
-      return { kind: "soft", types, label: types.map((t) => JOB_SIGNAL_LABEL[t]).join("/"), evidence: soft.get(types[0]) };
+      return { kind: "soft", types, label: types.map((t) => JOB_SIGNAL_LABEL[t]).join("/"), evidence: soft.get(types[0]), internship };
     }
-    return { kind: "unknown", label: "未标明", evidence: "" };
+    return { kind: "unknown", label: "未标明", evidence: "", internship };
   }
 
   // filter 为 normalizeJobTypeFilter 的结果：{ types: [...], years: [...], degree }
@@ -567,8 +643,10 @@
     || (filter.types.includes("social") && filter.years.length < JOB_YEARS.length)
     || !!activeDegree(filter);
 
-  function jobTypeMatches(result, { types, years }) {
+  function jobTypeMatches(result, filter) {
+    const { types, years } = filter;
     if (result.kind === "years") return types.includes("social") && years.includes(result.bucket);
+    if (onlyIntern(filter)) return result.internship?.ok === true;
     if (result.kind === "soft") {
       return result.types.some((t) => t === "open"
         || (t === "social" ? types.includes("social") && years.includes("none") : types.includes(t)));
@@ -2262,7 +2340,7 @@
         wrap.appendChild(row);
         return wrap;
       };
-      const typesSection = make("岗位类型", "取消勾选的类型不投；没标类型的岗位照常收集，打开详情后按描述再判断", JOB_TYPES, "types");
+      const typesSection = make("岗位类型", "只勾选实习时，查看详情后仍缺少实习依据的岗位会跳过", JOB_TYPES, "types");
       const rulesLink = document.createElement("a");
       rulesLink.className = "zdl-filter-link";
       rulesLink.href = `${REPO_URL}#岗位类型怎么判断`;
@@ -5003,10 +5081,12 @@
         });
         const degree = degreeRejectBy(detailTags.length ? [...(item.tags || []), ...detailTags] : item.tags || [], state.jobTypeFilter);
         if (degree) return skip(`学历要求"${degree}"`, `学历要求"${degree}"`, true);
+        const internship = onlyIntern(state.jobTypeFilter) && jobType.internship;
         if (!jobTypeAccepted(jobType)) {
+          if (internship) return skip(internship.reason, "实习条件不符", true);
           return skip(`岗位类型"${jobType.label}"不在投递范围${jobType.evidence ? `（${jobType.evidence}）` : ""}`, `岗位类型"${jobType.label}"`, true);
         }
-        matchReason = `类型"${jobType.label}"`;
+        matchReason = internship ? `实习依据 ${internship.reason}` : `类型"${jobType.label}"`;
       }
       if (state.detailBlockedTags.length || state.detailRequiredTags.length || state.detailOptionalTags.length) {
         // 判断用小写文本，日志片段从原文截取（关键词正则不区分大小写，命中位置一致）
@@ -5032,7 +5112,7 @@
 
           const missedRequired = state.detailRequiredTags.find((kw) => !matchKeyword(wideText, kw));
           if (missedRequired) return skip(`缺少必须词"${missedRequired}"`, `缺少"${missedRequired}"`, true);
-          if (state.detailRequiredTags.length) matchReason = `必须"${state.detailRequiredTags.join("、")}"`;
+          if (state.detailRequiredTags.length) matchReason = [matchReason, `必须"${state.detailRequiredTags.join("、")}"`].filter(Boolean).join("；");
 
           if (state.detailOptionalTags.length) {
             const matchedOptional = state.detailOptionalTags.filter((kw) => matchKeyword(wideText, kw));
@@ -5403,21 +5483,36 @@
       return !!ready;
     },
 
-    // 每轮都先看限制提醒，再看发送结果，避免漏掉迟到的上限提示。
-    async waitForChatResult(run) {
-      for (let step = 0; step <= 2; step++) {
-        const result = await this.waitFor(() => findLimitDialog() || (findGreetingClose() && "sent"), 8000);
-        if (!result || !Delivery.isCurrent(run, true)) return null;
-        if (result === "sent") return "sent";
+    async dismissReminder(run, quota) {
+      if (!Delivery.isCurrent(run) || !quota.confirm) return false;
+      this.log("BOSS 提醒：已沟通 120 位，还剩 30 次");
+      quota.confirm.click();
+      // 等动画结束，不能在同一个提醒上反复点击。第二层可能直接换成上限提示。
+      return this.waitFor(() => findLimitDialog()?.kind !== "reminder", 2000, 150);
+    },
 
-        const body = result.querySelector(BOSS.limitDialogBody)?.textContent || "";
-        const reached = BOSS.limitReachedTexts.some((text) => body.includes(text));
-        const confirm = result.querySelector(BOSS.dialogConfirm);
-        if (step < 2) confirm?.click();
-        if (reached) return "limit";
-        if (!confirm || step === 2) return null;
-        await this.delay(400);
+    // 提醒不代表本次已发送，点“好”后仍要等明确的发送结果。
+    async waitForChatResult(run) {
+      for (let step = 0; step < 2; step++) {
+        const result = await this.waitFor(() => {
+          const quota = findLimitDialog();
+          if (!quota) return findGreetingClose() && { kind: "sent" };
+          return quota.kind === "limit" || quota.confirm ? quota : null;
+        }, 8000);
+        if (!Delivery.isCurrent(run, true)) return null;
+        if (result?.kind === "sent") return "sent";
+        if (result?.kind === "limit") {
+          result.confirm?.click();
+          return "limit";
+        }
+        if (!result || step || !await this.dismissReminder(run, result)) break;
       }
+      if (findLimitDialog()) {
+        this.log("沟通提示未关闭，已停止投递，请手动处理");
+        run.failed = true;
+        stopProcess(run);
+      }
+      return null;
     },
 
     async handleGreetingModal(companyName, companyLogo, jobTitle, run) {
@@ -5452,11 +5547,14 @@
       for (let attempt = 0; attempt < 3; attempt++) {
         if (!Delivery.isCurrent(run, true)) return true;
         const close = findGreetingClose();
-        if (!close) return true;
+        if (!close) break;
         close.click();
         await this.delay(300);
       }
-      if (findGreetingClose()) {
+      // 有时先显示发送成功，关掉后才露出额度提醒。
+      const quota = findLimitDialog();
+      if (quota?.kind === "reminder") await this.dismissReminder(run, quota);
+      if (findGreetingClose() || findLimitDialog()) {
         this.log("已确认发送，但沟通弹窗未关闭，已停止投递，请手动关闭");
         run.failed = true;
         stopProcess(run);
