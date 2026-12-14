@@ -184,7 +184,8 @@ export const Delivery = {
       elements.controlBtn.classList.toggle("is-running", !!state.activeRun);
     }
     if (elements.miniIcon) {
-      const label = state.isRunning ? "海投助手投递中，点击展开" : "展开海投助手";
+      const label = (state.isRunning ? "海投助手投递中，点击展开" : "展开海投助手")
+        + (elements.miniIcon.classList.contains("zdl-has-update") ? "，有新版本" : "");
       elements.miniIcon.classList.toggle("running", state.isRunning);
       elements.panel?.classList.toggle("zdl-is-running", state.isRunning);
       elements.miniIcon.title = label;

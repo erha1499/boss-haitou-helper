@@ -8,6 +8,7 @@ import { PanelMethods, minimizePanel } from "./panel.js";
 import { RemedyMethods } from "./remedy.js";
 import { SettingsMethods } from "./settings.js";
 import { TutorialMethods } from "./tutorial.js";
+import { initUpdates } from "./updates.js";
 import { WizardMethods } from "./wizard-dialog.js";
 
 // 界面方法按功能分在 ui/ 下的各个文件里，这里拼成同一个 UI 对象，方法之间照常用 this 互相调用。
@@ -16,6 +17,7 @@ export const UI = {
     this._applyTheme();
     this.createControlPanel();
     this.createMiniIcon();
+    initUpdates(elements.panel, elements.miniIcon, SCRIPT_VERSION);
 
     document.addEventListener("click", (e) => {
       if (!e.isTrusted) return;
@@ -38,7 +40,7 @@ export const UI = {
       minimizePanel();
     });
     window.addEventListener("keydown", (e) => {
-      if (elements.configDialog.open || elements.wizardDialog?.open || this._confirmDialog?.open) return;
+      if (elements.configDialog.open || elements.wizardDialog?.open || this._confirmDialog?.open || e.target.closest?.(".zdl-updates")) return;
       if (e.key === "Escape" && !document.getElementById("zdl-tutorial")
         && (!elements.settingsPanel.hidden || !elements.accountsPanel.hidden)) {
         e.preventDefault();

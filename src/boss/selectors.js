@@ -45,7 +45,7 @@ export const BOSS = {
   // 点“立即沟通”后的弹窗
   limitDialog: ".chat-block-dialog",
   limitAcknowledge: ["好", "好的", "知道了", "我知道了", "确定"],
-  chatDialog: '.chat-block-dialog, dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
+  chatDialog: ':is(.chat-block-dialog, dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]):not(#boss-pro-panel *)',
   greetingTitle: ".greet-boss-header h3, h2, h3, [role=heading]",
   greetingTitleText: "已向BOSS发送消息",
   greetingAction: 'a, button, [role="button"], .cancel-btn, .sure-btn',

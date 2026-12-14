@@ -19,6 +19,9 @@ export async function buildAll() {
 
 export async function buildScript() {
   const meta = (await readFile(`${root}src/meta.js`, "utf8")).trimEnd();
+  // @grant none 下部分管理器不提供 GM_info，直接把脚本头的版本号编入产物。
+  const version = meta.match(/^\/\/\s+@version\s+(\d+\.\d+\.\d+)$/m)?.[1];
+  if (!version) throw new Error("脚本头缺少有效的 @version");
   const bundle = await rollup({
     input: `${root}src/main.js`,
     // 不做摇树优化：代码都在用，关掉后输出和源码一致（否则常量会被内联成 3e3 这类写法）。
@@ -29,7 +32,7 @@ export async function buildScript() {
       warn(warning);
     },
   });
-  const { output } = await bundle.generate({ format: "iife", banner: `${meta}\n`, indent: "  " });
+  const { output } = await bundle.generate({ format: "iife", banner: `${meta}\n`, intro: `const SCRIPT_VERSION = "${version}";`, indent: "  " });
   await bundle.close();
   return output[0].code;
 }

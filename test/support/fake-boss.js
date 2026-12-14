@@ -53,7 +53,7 @@ function tabsHtml(tabs) {
 // session：预先放进 sessionStorage 的内容（模拟投递中自动刷新后的页面）
 // tabs：[{ name, jobs }] 用户的求职意向，jobs 是点这个栏目后列表里的岗位；“推荐”栏目的岗位是 jobs
 // filteredJobs：「推荐」选了筛选条件后列表里的岗位，不传就还是 jobs
-export async function openFakeBoss({ jobs, filteredJobs = null, tabs = null, storage = {}, session = {}, detailDelay = 40, detailBroken = false } = {}) {
+export async function openFakeBoss({ jobs, filteredJobs = null, tabs = null, storage = {}, session = {}, detailDelay = 40, detailBroken = false, fetch = null } = {}) {
   const code = await readFile(OUTPUT_FILE, "utf8");
   const html = `<!doctype html><html><head></head><body>${tabsHtml(tabs)}
     <ul class="job-list">${jobs.map(cardHtml).join("")}</ul>
@@ -200,6 +200,7 @@ export async function openFakeBoss({ jobs, filteredJobs = null, tabs = null, sto
     }, 100);
   });
 
+  if (fetch) w.fetch = fetch;
   w.eval(code);
   w.dispatchEvent(new w.Event("load"));
 

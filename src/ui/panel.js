@@ -277,12 +277,10 @@ export const PanelMethods = {
   _createTitle() {
     const wrapper = document.createElement("div");
     wrapper.className = "zdl-title-wrap";
-    let version = "";
-    try { version = typeof GM_info !== "undefined" ? GM_info.script?.version || "" : ""; } catch (error) {}
     wrapper.innerHTML = `<div class="zdl-title-icon">${SVG_ICON}</div>
         <div class="zdl-title-text">
           <h3>BOSS 海投助手</h3>
-          ${version ? `<span class="zdl-version">v${version}</span>` : ""}
+          <button type="button" class="zdl-version" aria-haspopup="dialog">v${SCRIPT_VERSION} · 检查更新</button>
         </div>`;
     return wrapper;
   },
@@ -386,7 +384,7 @@ export const PanelMethods = {
 
   _makeDraggable(panel) {
     // 筛选div、日志div、缩放手柄及其内部不可拖动
-    const NO_DRAG = "a, .zdl-delivery-controls, .zdl-log-section, .zdl-stats-strip, .zdl-scroll-wrap, .zdl-log, .zdl-resize-handle, button, input, select, textarea, .zdl-tag, .zdl-status-chip, .zdl-collapse-header, .zdl-tag-add-trigger, .zdl-tag-remove, .zdl-salary-select, .zdl-salary-input";
+    const NO_DRAG = "a, dialog, .zdl-delivery-controls, .zdl-log-section, .zdl-stats-strip, .zdl-scroll-wrap, .zdl-log, .zdl-resize-handle, button, input, select, textarea, .zdl-tag, .zdl-status-chip, .zdl-collapse-header, .zdl-tag-add-trigger, .zdl-tag-remove, .zdl-salary-select, .zdl-salary-input";
 
     panel.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;

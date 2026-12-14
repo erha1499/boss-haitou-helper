@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         boss海投助手
 // @namespace    https://github.com/erha1499
-// @version      2.7.2
+// @version      2.8.0
 // @description  BOSS 直聘批量筛选与自动沟通：岗位类型、关键词、薪资、招聘者多层筛选，实时预览筛选结果。安装后打开 BOSS 直聘「职位」页使用
 // @author       erha1499
 // @match        https://www.zhipin.com/*
@@ -18,6 +18,8 @@
 
 (function () {
   'use strict';
+
+  const SCRIPT_VERSION = "2.8.0";
 
   const CONFIG = {
     BASIC_INTERVAL: 1000,
@@ -92,7 +94,7 @@
     // 点“立即沟通”后的弹窗
     limitDialog: ".chat-block-dialog",
     limitAcknowledge: ["好", "好的", "知道了", "我知道了", "确定"],
-    chatDialog: '.chat-block-dialog, dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]',
+    chatDialog: ':is(.chat-block-dialog, dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="dialog" i], [class*="modal" i], [class*="popup" i]):not(#boss-pro-panel *)',
     greetingTitle: ".greet-boss-header h3, h2, h3, [role=heading]",
     greetingTitleText: "已向BOSS发送消息",
     greetingAction: 'a, button, [role="button"], .cancel-btn, .sure-btn',
@@ -3383,12 +3385,10 @@
     _createTitle() {
       const wrapper = document.createElement("div");
       wrapper.className = "zdl-title-wrap";
-      let version = "";
-      try { version = typeof GM_info !== "undefined" ? GM_info.script?.version || "" : ""; } catch (error) {}
       wrapper.innerHTML = `<div class="zdl-title-icon">${SVG_ICON}</div>
         <div class="zdl-title-text">
           <h3>BOSS 海投助手</h3>
-          ${version ? `<span class="zdl-version">v${version}</span>` : ""}
+          <button type="button" class="zdl-version" aria-haspopup="dialog">v${SCRIPT_VERSION} · 检查更新</button>
         </div>`;
       return wrapper;
     },
@@ -3492,7 +3492,7 @@
 
     _makeDraggable(panel) {
       // 筛选div、日志div、缩放手柄及其内部不可拖动
-      const NO_DRAG = "a, .zdl-delivery-controls, .zdl-log-section, .zdl-stats-strip, .zdl-scroll-wrap, .zdl-log, .zdl-resize-handle, button, input, select, textarea, .zdl-tag, .zdl-status-chip, .zdl-collapse-header, .zdl-tag-add-trigger, .zdl-tag-remove, .zdl-salary-select, .zdl-salary-input";
+      const NO_DRAG = "a, dialog, .zdl-delivery-controls, .zdl-log-section, .zdl-stats-strip, .zdl-scroll-wrap, .zdl-log, .zdl-resize-handle, button, input, select, textarea, .zdl-tag, .zdl-status-chip, .zdl-collapse-header, .zdl-tag-add-trigger, .zdl-tag-remove, .zdl-salary-select, .zdl-salary-input";
 
       panel.addEventListener("mousedown", (e) => {
         if (e.button !== 0) return;
@@ -4063,6 +4063,152 @@
     },
   };
 
+  const repo = REPO_URL.replace("https://github.com/", "");
+  const raw = `https://raw.githubusercontent.com/${repo}/main`;
+  const file = "boss-haitou-helper.user.js";
+  // 安装链接始终指向仓库中的脚本，远程响应和本地缓存只能提供版本号、文字。
+  const INSTALL_URL = `${raw}/${file}`;
+  const HISTORY_URL = `${REPO_URL}/commits/main/${file}`;
+  const CHECK_INTERVAL = 30 * 60 * 1000;
+  const UPDATE_KEY = "zdlUpdateCheckV1";
+
+  const validVersion = (value) => typeof value === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value);
+
+  function isNewer(candidate, installed) {
+    if (!validVersion(candidate) || !validVersion(installed)) return false;
+    const a = candidate.split(".").map(Number);
+    const b = installed.split(".").map(Number);
+    return a[0] !== b[0] ? a[0] > b[0] : a[1] !== b[1] ? a[1] > b[1] : a[2] > b[2];
+  }
+
+  async function request(url) {
+    const response = await fetch(url, {
+      credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error("无法访问 GitHub");
+    return response;
+  }
+
+  async function fetchVersion() {
+    const response = await request(`${raw}/src/meta.js`);
+    const meta = await response.text();
+    const version = meta.match(/^\/\/[ \t]+@version[ \t]+(\S+)[ \t]*$/m)?.[1];
+    if (!validVersion(version)) throw new Error("无法读取版本号");
+    return version;
+  }
+
+  async function recentChanges() {
+    const response = await request(`https://api.github.com/repos/${repo}/commits?sha=main&path=${file}&per_page=12`);
+    const commits = await response.json();
+    return commits.map((item) => item.commit.message.split(/\r?\n/, 1)[0].trim().slice(0, 180))
+      .filter((line) => line && !/^bump version to\b/i.test(line)).slice(0, 5);
+  }
+
+  // 刷新换批和多标签页共用检查时间。失败时保留已发现的版本，稍后重试。
+  function readUpdateCache() {
+    let value;
+    try { value = JSON.parse(localStorage.getItem(UPDATE_KEY)); } catch {}
+    const age = Date.now() - value?.time;
+    return {
+      version: validVersion(value?.version) ? value.version : "",
+      fresh: age >= 0 && age < (value?.failed ? 5 * 60 * 1000 : CHECK_INTERVAL),
+    };
+  }
+
+  function initUpdates(panel, mini, current) {
+    const trigger = panel.querySelector(".zdl-version");
+    const banner = document.createElement("div");
+    banner.className = "zdl-update-banner";
+    banner.hidden = true;
+    banner.setAttribute("role", "status");
+    banner.innerHTML = `<strong></strong><button type="button" aria-haspopup="dialog">更新日志</button>
+    <a href="${INSTALL_URL}" target="_blank" rel="noopener noreferrer">立即更新 ↗</a>`;
+    panel.querySelector(".zdl-kpi").before(banner);
+
+    const dialog = document.createElement("dialog");
+    dialog.className = "zdl-import-dialog zdl-updates";
+    dialog.setAttribute("aria-labelledby", "zdl-updates-title");
+    dialog.innerHTML = `<div class="zdl-settings-header"><h4 id="zdl-updates-title">版本更新</h4>
+      <button type="button" class="zdl-icon-btn" aria-label="关闭">×</button></div>
+    <div class="zdl-import-body">
+      <p class="zdl-confirm-message" role="status"></p>
+      <div class="zdl-update-heading"><strong>最近更新</strong>
+        <a href="${HISTORY_URL}" target="_blank" rel="noopener noreferrer">全部提交 ↗</a></div>
+      <ul></ul>
+      <p class="zdl-config-scope" hidden>在脚本管理器中确认更新，投递结束后刷新职位页生效。</p>
+    </div>
+    <div class="zdl-import-footer">
+      <button type="button" class="zdl-config-btn">重新检查</button>
+      <a class="zdl-config-btn zdl-config-primary" href="${INSTALL_URL}" target="_blank" rel="noopener noreferrer" hidden>立即更新 ↗</a>
+    </div>`;
+    panel.append(dialog);
+    const status = dialog.querySelector('[role="status"]');
+    const install = dialog.querySelector(".zdl-config-primary");
+    const retry = dialog.querySelector(".zdl-import-footer button");
+    const list = dialog.querySelector("ul");
+    let checking = false;
+    let changesTime = 0;
+    let loadingChanges = false;
+
+    function render(version, failed = false) {
+      const available = isNewer(version, current);
+      banner.hidden = !available;
+      if (available) banner.querySelector("strong").textContent = `新版 v${version}`;
+      mini.classList.toggle("zdl-has-update", available);
+      install.hidden = dialog.querySelector(".zdl-config-scope").hidden = !available;
+      const message = available ? `发现新版 v${version}` : "暂无新版";
+      status.textContent = `当前 v${current} · ${failed ? "检查失败，请稍后重试" : message}`;
+    }
+
+    async function check(manual = false) {
+      if (checking || (!manual && (document.hidden || !isJobsPage()))) return;
+      const cached = readUpdateCache();
+      if (!manual && cached.fresh) return;
+      checking = retry.disabled = true;
+      status.textContent = `当前 v${current} · 正在检查…`;
+      let version = cached.version;
+      let failed = false;
+      try { version = await fetchVersion(); } catch { failed = true; }
+      try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ version, time: Date.now(), failed })); } catch {}
+      render(version, failed);
+      checking = retry.disabled = false;
+    }
+
+    async function showChanges() {
+      if (loadingChanges || Date.now() - changesTime < 60000) return;
+      loadingChanges = true;
+      list.textContent = "正在读取提交记录…";
+      try {
+        const lines = await recentChanges();
+        list.replaceChildren(...lines.map((textContent) => Object.assign(document.createElement("li"), { textContent })));
+        if (!lines.length) list.textContent = "暂无提交记录";
+        changesTime = Date.now();
+      } catch {
+        list.textContent = "暂时无法读取提交记录，可在 GitHub 查看。";
+      } finally {
+        loadingChanges = false;
+      }
+    }
+
+    function open() {
+      dialog.showModal();
+      check(true);
+      showChanges();
+    }
+    trigger.addEventListener("click", open);
+    banner.querySelector("button").addEventListener("click", open);
+    dialog.querySelector(".zdl-icon-btn").addEventListener("click", () => dialog.close());
+    retry.addEventListener("click", () => { check(true); showChanges(); });
+    render(readUpdateCache().version);
+    window.addEventListener("storage", (e) => {
+      if (e.key === UPDATE_KEY) render(readUpdateCache().version);
+    });
+    document.addEventListener("visibilitychange", () => check());
+    // 每分钟只核对本地时间，前台停留时也能在缓存到期后发现新版。
+    setInterval(() => check(), 60000);
+    check();
+  }
+
   const WizardMethods = {
     // 求职向导：几个选择题生成规则，应用前预览改动，应用后可在底部撤销
     // 求职向导：弹窗里回答几个选择题生成基础规则，应用前预览改动，应用后可在底部撤销
@@ -4286,6 +4432,7 @@
       this._applyTheme();
       this.createControlPanel();
       this.createMiniIcon();
+      initUpdates(elements.panel, elements.miniIcon, SCRIPT_VERSION);
 
       document.addEventListener("click", (e) => {
         if (!e.isTrusted) return;
@@ -4308,7 +4455,7 @@
         minimizePanel();
       });
       window.addEventListener("keydown", (e) => {
-        if (elements.configDialog.open || elements.wizardDialog?.open || this._confirmDialog?.open) return;
+        if (elements.configDialog.open || elements.wizardDialog?.open || this._confirmDialog?.open || e.target.closest?.(".zdl-updates")) return;
         if (e.key === "Escape" && !document.getElementById("zdl-tutorial")
           && (!elements.settingsPanel.hidden || !elements.accountsPanel.hidden)) {
           e.preventDefault();
@@ -4506,7 +4653,8 @@
         elements.controlBtn.classList.toggle("is-running", !!state.activeRun);
       }
       if (elements.miniIcon) {
-        const label = state.isRunning ? "海投助手投递中，点击展开" : "展开海投助手";
+        const label = (state.isRunning ? "海投助手投递中，点击展开" : "展开海投助手")
+          + (elements.miniIcon.classList.contains("zdl-has-update") ? "，有新版本" : "");
         elements.miniIcon.classList.toggle("running", state.isRunning);
         elements.panel?.classList.toggle("zdl-is-running", state.isRunning);
         elements.miniIcon.title = label;
@@ -6179,8 +6327,25 @@ li.job-card-box.zdl-current-card{outline:2px solid var(--zdl-primary);outline-of
 @media(max-width:380px){.zdl-panel{padding:14px}.zdl-header{column-gap:8px}.zdl-title-wrap{gap:7px}.zdl-title-icon{width:30px;height:30px;flex-basis:30px}.zdl-title-text h3{font-size:14px}.zdl-btn-group{gap:2px}.zdl-header .zdl-icon-btn{width:26px;height:26px;flex-basis:26px}.zdl-delivery-target{gap:6px}.zdl-settings-open{padding:5px 8px}.zdl-settings-panel{padding:14px}}
 @media(prefers-reduced-motion:reduce){.zdl-panel *,.zdl-settings-panel *,.zdl-history-panel *{transition:none!important}.zdl-mini-icon,.zdl-mini-icon::after,.zdl-logo .zdl-plane,.zdl-logo .zdl-wave,.zdl-settings-panel,.zdl-history-panel,.zdl-notify{animation:none!important;transition:none!important}.zdl-entry,.zdl-entry-icon::after{animation:none}}
 
-.zdl-title-text{display:flex;align-items:baseline;gap:6px;min-width:0}
-.zdl-version{padding:0 5px;border-radius:5px;background:var(--zdl-secondary);color:var(--zdl-text-4);font:500 10px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace}
+.zdl-title-text{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
+.zdl-version,.zdl-update-banner button{border:0;padding:0;background:none;color:var(--zdl-text-3);font:500 11px/1.6 var(--zdl-font);white-space:nowrap;cursor:pointer}
+.zdl-version:hover,.zdl-update-banner button:hover,.zdl-update-heading a:hover{color:var(--zdl-primary);text-decoration:underline}
+.zdl-update-banner:not([hidden]){grid-column:1/-1;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:7px 10px 7px 12px;background:var(--zdl-accent);border-radius:9px;color:var(--zdl-primary);font-size:12px}
+.zdl-update-banner strong,.zdl-update-heading strong{font-weight:600}
+.zdl-update-banner button{color:var(--zdl-text-2);font-size:12px}
+.zdl-update-banner a{margin-left:auto;border-radius:6px;padding:4px 9px;background:var(--zdl-primary);color:#fff;line-height:1.6;font-weight:500;text-decoration:none}
+.zdl-update-banner a:hover{background:#255fd3}
+.zdl-mini-icon.zdl-has-update::before{content:"";position:absolute;top:0;right:0;width:9px;height:9px;background:#ff7043;border:2px solid white;border-radius:50%}
+.zdl-updates{width:min(410px,calc(100vw - 24px))}
+.zdl-updates .zdl-icon-btn{font-size:21px;line-height:1}
+.zdl-update-heading{display:flex;align-items:center;justify-content:space-between;margin:18px 0 5px;font-size:13px}
+.zdl-update-heading a{font-size:12px;color:var(--zdl-primary)}
+.zdl-updates ul{margin:0;padding:0;color:var(--zdl-text-2);font-size:13px;line-height:1.6;user-select:text}
+.zdl-updates li{list-style:disc outside;margin:0 0 6px 16px;overflow-wrap:anywhere}
+.zdl-updates li::marker{color:var(--zdl-primary)}
+.zdl-updates .zdl-config-primary{text-decoration:none}
+.zdl-header{container-type:inline-size}
+@container (max-width:305px){.zdl-header .zdl-title-icon{display:none}.zdl-header .zdl-btn-group{gap:1px}.zdl-header .zdl-title-text h3{font-size:14px}}
 .zdl-kpi{grid-column:1/-1;padding:12px 14px 13px;border:1px solid var(--zdl-border);border-radius:12px;background:linear-gradient(180deg,#fafcff 0%,#f4f7fd 100%)}
 .zdl-kpi-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .zdl-kpi-label{color:var(--zdl-text-3);font-size:12px;font-weight:500;letter-spacing:.02em}
